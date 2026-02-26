@@ -1,0 +1,156 @@
+# CIVIX Legal Assistant: Technical Implementation Report
+
+## SECTION 1 — FINAL PROJECT PURPOSE
+
+The **CIVIX Legal Assistant** is a production-grade, local-first legal guidance system designed to bridge the gap between complex legal statutes and citizen action. 
+
+*   **Problem**: Navigating legal rights is often overwhelming due to "dense legalese," lack of clear procedural steps, and the cost of initial legal advice.
+*   **Solution**: CIVIX provides an interactive "Legal Workspace" where users can upload documents (Acts/Circulars) and describe their grievances. The system automatically identifies the legal category (Case Detection), searches the indexed knowledge base (RAG), and generates a structured, 5-step **Action Plan** with specific authorities to contact.
+*   **Target Users**: Citizens, HR professionals, and legal researchers who need rapid, grounded procedural guidance without cloud-dependency.
+*   **Key Differentiator**: Unlike general chatbots (GPT-x) which often hallucinate legal codes, CIVIX is **Action-First**. It never returns a wall of text without a structured Action Plan, and every claim is anchored in local PDF citations.
+
+---
+
+## SECTION 2 — FINAL SYSTEM CAPABILITIES
+
+The system currently supports the following fully-implemented capabilities:
+
+1.  **Document Ingestion Pipeline**: Robust PDF parsing and semantic chunking with persistence in SQLite.
+2.  **Multimodal Search**: A 3-layered retrieval strategy (Vector Search → Keyword Fallback → Full-Text Search).
+3.  **Cross-Encoder Reranking**: Re-evaluates top vector results using a secondary "Reranker" model to maximize semantic relevance.
+4.  **Streaming SSE Architecture**: Real-time progress indicators and token-by-token LLM output to mask latency.
+5.  **Context Extraction**: Deterministic extraction of names, locations, and dates from chat turns using regex patterns.
+6.  **Case Object Construction**: Maps user situation to defined legal categories (Housing, Workplace, Consumer, etc.).
+7.  **Action Plan Engine**: Generates 5-step tactical plans (Immediate → Evidence → Notice → Filing → Escalation).
+8.  **Visual Flowcharts**: Transforms procedural steps into structured JSON for frontend hierarchy rendering.
+9.  **Automated Document Drafting**: Generates PDF legal notices and complaints by auto-filling case data into templates.
+10. **Checklist Generation**: Produces a customized "Document Checklist" based on the identified case type.
+
+---
+
+## SECTION 3 — FULL DATA FLOW (STEP BY STEP)
+
+1.  **User Input**: User submits a message (e.g., "My landlord won't return my deposit").
+2.  **Context Extraction**: `contextExtractionService` runs regex passes to pull entities (`location`, [name](file:///c:/Users/autho/Downloads/projects/civix/backend/routes/upload.js#15-19)).
+3.  **Case Detection**: `caseBuilderService` keywords-scores the message to detect the `issue_category` (e.g., `housing_dispute`).
+4.  **Query Normalization**: The raw message is cleaned for better embedding performance.
+5.  **Retrieval Pipeline**: 
+    *   `embeddingService` converts query to a 384-dim vector.
+    *   `db.vectorSearch` finds top 20 candidate chunks in the SQLite database.
+    *   `rerankerService` scores these 20 against the user query, keeping only the top 5 (High Fidelity).
+6.  **LLM Synthesis**: The top 5 chunks + the [CaseObject](file:///c:/Users/autho/Downloads/projects/civix/src/components/panels/ActionPlanPanel.tsx#22-31) are passed to the local LLM ([phi3](file:///c:/Users/autho/Downloads/projects/civix/backend/Modelfile-phi3)) with a "Action-First" system prompt.
+7.  **Progress Streaming**: The backend begins yielding SSE events: `extracting_context` → `searching_laws` → `generating_token`.
+8.  **Secondary Generation**: 
+    *   `actionPlannerService` builds the structured 5-step JSON.
+    *   `documentService` (if triggers) prepares a complaint draft.
+9.  **Final Response**: The frontend renders the LLM text, populates the "Action Plan" tab, and triggers a "Draft Document" toast.
+
+---
+
+## SECTION 4 — MODEL & AI STACK USED
+
+*   **Embedding Model**: `Xenova/bge-small-en-v1.5`. Chosen for its high benchmark performance relative to its 384-dimension size (saves memory/disk). Runs locally via Transformers.js.
+*   **Reranker Model**: `Xenova/ms-marco-MiniLM-L-6-v2`. A cross-encoder model used to solve the "embedding gap" (where similar vectors aren't necessarily relevant).
+*   **Local LLM**: [phi3](file:///c:/Users/autho/Downloads/projects/civix/backend/Modelfile-phi3) (instruct-tuned). Used via **Ollama**. Chosen for its excellent reasoning-to-speed ratio on consumer hardware.
+*   **Persistence**: `SQLite` for metadata and vector storage (using custom blob-based cosine similarity).
+*   **Health Checks**: The backend verifies Ollama connectivity AND runs a test embedding at startup. If any model is missing, the server logs explicit "Ollama pull" setup instructions.
+
+---
+
+## SECTION 5 — KNOWLEDGE INGESTION PIPELINE
+
+1.  **Upload**: PDFs are stored in `/uploads`.
+2.  **Extraction**: `pdfExtractService` uses raw text parsing to recover content.
+3.  **Chunking**: `CHUNKING: { MAX_TOKENS: 500, OVERLAP_TOKENS: 100 }`. Small overlaps prevent loss of context across windows.
+4.  **Vectorization**: Chunks are embedded individually and saved in the `knowledge_chunks` table.
+5.  **Reindexing**: The system supports "Auto-Reindex" which clears the database and rebuilds all vectors from the `/uploads` disk state to ensure synchronization.
+
+---
+
+## SECTION 6 — ACTION SYSTEM LOGIC
+
+Logic flows from **Unstructured** to **Semi-Structured** to **Procedural**:
+
+1.  **Detection**: Keywords like "evict," "rent," or "deposit" trigger the `housing_dispute` category.
+2.  **Authority Mapping**: The `CASE_KNOWLEDGE` matrix maps `housing_dispute` → `Rent Control Court`.
+3.  **Step Generation**:
+    *   *Step 1*: Immediate notice (derived from `CASE_KNOWLEDGE.first_action`).
+    *   *Step 2*: Evidence gathering (customized by `opposing_party` name).
+    *   *Step 3*: Formal notice (cites the relevant legislative section detected).
+    *   *Step 4*: Filing with the primary authority.
+    *   *Step 5*: Escalation path to High Court.
+
+---
+
+## SECTION 7 — FLOWCHART SYSTEM
+
+*   **Logic**: The [ActionPlan](file:///c:/Users/autho/Downloads/projects/civix/src/App.tsx#23-31) JSON object contains a `steps` array. 
+*   **Transformation**: The `/api/flowchart` endpoint wraps this array into a tree-like structure.
+*   **Frontend**: The React UI renders these as visual "Phase Cards" in the Action Plan tab, showing timelines (e.g., "Within 7 days") and required documents for each node.
+
+---
+
+## SECTION 8 — DOCUMENT GENERATOR SYSTEM
+
+1.  **Auto-Fill**: The context extractor pulls the user's name and the opposing party (e.g., "Landlord").
+2.  **Templating**: `templates.json` holds high-fidelity templates for each case type.
+3.  **RAG Injection**: Uniquely, the document generator runs its own mini-retrieval to find relevant "Legal Sections" to quote directly in the generated PDF letter.
+4.  **Synthesis**: Uses `pdfKit` to generate a formatted legal notice in memory and stream it to the browser.
+
+---
+
+## SECTION 9 — PERFORMANCE & OPTIMIZATION
+
+*   **Model Caching**: Embedding and Reranker models are singletons. They load once on boot and stay in memory.
+*   **SSE Streaming**: Prevents "Request Timed Out" errors during long AI generations by keeping the HTTP connection open.
+*   **Retrieval Limits**: `TOP_K` is capped at 5 to prevent LLM context-window overflow and reduce "hallucination noise."
+*   **Database**: SQLite indices on `file_name` and `ingestion_status` for sub-millisecond document management.
+
+---
+
+## SECTION 10 — ERROR HANDLING & SAFETY
+
+*   **AI Offline**: If Ollama is down, the system returns a `503 Service Unavailable` with a specific `action` field instructing the user to start the service.
+*   **Empty RAG**: If no documents match, the system explicitly tells the user: "No matching legal provisions found in knowledge base." It does **not** improvise laws.
+*   **Ingestion Safety**: Failed PDFs are marked as `FAILED` in the database, preventing broken chunks from corrupting search results.
+
+---
+
+## SECTION 11 — FINAL PROJECT ARCHITECTURE
+
+```mermaid
+graph TD
+    User((User)) -->|Interact| React[React Frontend]
+    React -->|SSE Streams| Control[Express Controllers]
+    Control -->|Logic| Services[Legal Services Layer]
+    
+    subgraph AI Infrastructure
+        Services -->|Query| Embed[Embedding Service]
+        Services -->|Rerank| Rerank[Reranker Service]
+        Services -->|Synthesis| LLM[Ollama phi3]
+    end
+    
+    subgraph Data Store
+        Services -->|Search| SQLite[(SQLite + Vector Ext)]
+        Services -->|Ingest| PDF[PDF Filesystem]
+    end
+    
+    Services -->|Plan| Planner[Action Plan Engine]
+    Services -->|Flow| Flow[Flowchart Engine]
+```
+
+---
+
+## SECTION 12 — FINAL USER EXPERIENCE WALKTHROUGH
+
+1.  **Onboarding**: User uploads *Labour_Act.pdf* via the Knowledge Panel.
+2.  **Querying**: User types: *"My manager is harassing me at work in Mumbai."*
+3.  **Real-Time Feedback**: UI shows: 
+    *   ⏳ *Analyzing situation details...*
+    *   ⏳ *Retrieving relevant laws...*
+4.  **Assistant Response**: AI streams: *"Based on the Workplace Harassment Act (PoSH), you should first file a complaint with the ICC..."*
+5.  **Workspace Update**: The **Action Plan** tab automatically populates with 5 steps and a checklist including "Witness statements" and "Email evidence."
+6.  **Final Action**: User clicks "**Draft Official Complaint**" to receive a pre-filled PDF tailored to their Mumbai location and management issue.
+
+---
+**Report generated for Production Version 1.0.0.**
